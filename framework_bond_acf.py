@@ -4,10 +4,11 @@
 Requires NumPy, SciPy and pymatgen. Run with --help for usage.
 Atom indices in the optional input mapping and the output mapping are zero-based
 XDATCAR indices. Each headerless row is center,ligand1,ligand2,...
+Use --split-oxygen to group retained M-O bonds by first-frame O coordination.
 """
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import csv
 from dataclasses import dataclass
 import gzip
@@ -28,6 +29,8 @@ from pymatgen.util.coord import pbc_shortest_vectors
 
 
 FRAME = re.compile(rb"\s*Direct\s+configuration\s*=\s*(\d+)\s*", re.IGNORECASE)
+OXYGEN_TYPES = ("OB", "OT", "OU")
+SPLIT_FILES = ("Ct_oxygen.csv", "oxygen_bonds.csv", "mapping_OB.csv", "mapping_OT.csv", "mapping_OU.csv")
 
 
 @dataclass
@@ -59,6 +62,14 @@ def read_header(handle):
 
 def decode_frames(species, lattice, lines):
     expected_values = len(lines) * 3
+    # Some exporters append an element symbol to every position.
+    if len(lines[0].split()) == 4:
+        symbols = [symbol.encode("ascii") for symbol in species]
+        for index, line in enumerate(lines):
+            coords, label = line.rsplit(None, 1)
+            if label != symbols[index % len(symbols)]:
+                raise ValueError("Coordinate label disagrees with the XDATCAR species order.")
+            lines[index] = coords + b"\n"
     coords = np.fromstring(b"".join(lines), dtype=np.float64, sep=" ")
     if coords.size != expected_values or not np.all(np.isfinite(coords)):
         raise ValueError("Malformed coordinate data. Expected three finite fractional values per atom.")
@@ -134,6 +145,45 @@ def crystalnn_pairs(species, lattice, coords, center, ligand):
     return pairs
 
 
+@dataclass(frozen=True)
+class OxygenSite:
+    category: str
+    motif: str
+    neighbors: tuple
+
+
+def classify_oxygen(batch, oxygen_indices, framework_cations=None):
+    """Use first-frame O-centered neighborhoods, independently of M-centered bond screening."""
+    species = batch.species
+    excluded = {"Li", "Na", "O", "Cl"}
+    allowed = set(framework_cations) if framework_cations else set(species) - excluded
+    if allowed & excluded or not allowed.intersection(species):
+        raise ValueError("Specify framework cations present in the trajectory, excluding Li/Na/O/Cl.")
+    keep = [i for i, symbol in enumerate(species) if symbol not in {"Li", "Na"}]
+    compact_index = {original: compact for compact, original in enumerate(keep)}
+    structure = Structure(batch.lattice, [species[i] for i in keep],
+                          batch.coordinates[0, keep], to_unit_cell=True)
+    cnn = CrystalNN()
+    result = {}
+    for oxygen in sorted(set(oxygen_indices)):
+        try:
+            info = cnn.get_nn_info(structure, compact_index[oxygen])
+        except Exception as error:
+            raise ValueError(f"CrystalNN failed for O at original index {oxygen}: {error}") from error
+        # Count each physical periodic image once and retain the original XDATCAR index.
+        neighbors = set()
+        for entry in info:
+            original = keep[entry["site_index"]]
+            if species[original] in allowed:
+                image = tuple(int(round(v)) for v in entry["image"])
+                neighbors.add((original, image))
+        counts = Counter(species[index] for index, _ in neighbors)
+        motif = "-".join(f"{symbol}{count}" for symbol, count in sorted(counts.items())) or "none"
+        category = "OB" if len(neighbors) >= 2 else "OT" if neighbors else "OU"
+        result[oxygen] = OxygenSite(category, motif, tuple(sorted(neighbors)))
+    return result
+
+
 def read_mapping(path, species, center, ligand):
     pairs = []
     centers_seen = set()
@@ -180,6 +230,7 @@ def endpoint_mask(initial_pairs, final_pairs, endpoint_filter):
 
 def stage_vectors(args, vector_path):
     pairs = None
+    oxygen = {}
     frame_count = 0
     with vector_path.open("wb") as handle:
         for batch in frame_batches(args.xdatcar):
@@ -195,6 +246,8 @@ def stage_vectors(args, vector_path):
                 if not pairs:
                     raise ValueError("No input or first-frame bonds were found.")
                 centers, ligands = np.asarray(pairs, dtype=np.intp).T
+                if args.split_oxygen:
+                    oxygen = classify_oxygen(batch, ligands, args.framework_cations)
                 valid_lengths = np.ones(len(pairs), dtype=bool)
                 zero_lengths = np.zeros(len(pairs), dtype=bool)
                 print(f"Reading trajectory for {len(pairs)} candidate bonds.", flush=True)
@@ -222,7 +275,7 @@ def stage_vectors(args, vector_path):
     indices = np.flatnonzero(valid_lengths)
     if not indices.size:
         raise ValueError("No bonds passed the mapping and length selection.")
-    return frame_count, pairs, indices
+    return frame_count, pairs, indices, oxygen
 
 
 def autocorrelation(vectors, indices, max_lag, origin_stride, workers):
@@ -249,21 +302,63 @@ def autocorrelation(vectors, indices, max_lag, origin_stride, workers):
     return sums / (n_origins * len(indices)), n_origins
 
 
-def write_results(out_dir, pairs, lags, frame_dt_fs, ct, n_origins, temp_dir):
+def write_mapping(path, pairs):
     by_center = defaultdict(list)
     for i, j in pairs:
         by_center[i].append(j)
-    with (temp_dir / "mapping.csv").open("w", encoding="utf-8", newline="") as handle:
+    with path.open("w", encoding="utf-8", newline="") as handle:
         csv.writer(handle).writerows((i, *ligands) for i, ligands in by_center.items())
+    return len(by_center)
+
+
+def split_correlations(vectors, indices, pairs, oxygen, max_lag, args, temp_dir):
+    """Transform each bond once. Empty groups have a zero count and no numerical Ct."""
+    groups = {category: [] for category in OXYGEN_TYPES}
+    with (temp_dir / "oxygen_bonds.csv").open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["center_index", "oxygen_index", "type", "coordination", "motif",
+                         "framework_index_and_image"])
+        for index in indices:
+            center, ligand = pairs[index]
+            site = oxygen[ligand]
+            groups[site.category].append(index)
+            detail = " ".join(f"{i}@({x},{y},{z})" for i, (x, y, z) in site.neighbors)
+            writer.writerow([center, ligand, site.category, len(site.neighbors), site.motif, detail])
+
+    total = np.zeros(max_lag + 1)
+    curves = {}
+    for category, selected in groups.items():
+        write_mapping(temp_dir / f"mapping_{category}.csv", (pairs[i] for i in selected))
+        if selected:
+            ct, n_origins = autocorrelation(vectors, selected, max_lag, args.origin_stride, args.workers)
+            total += len(selected) * ct
+            curves[category] = ct
+        print(f"{category}: {len(selected)} bonds", flush=True)
+    total /= len(indices)
+    with (temp_dir / "Ct_oxygen.csv").open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["lag_frames", "time_fs", "time_ps", "n_origins", "C_all", "n_all",
+                         "C_OB", "n_OB", "C_OT", "n_OT", "C_OU", "n_OU"])
+        for lag in range(0 if args.include_zero else 1, max_lag + 1):
+            dt = lag * (args.time_step * args.step_skip)
+            row = [lag, f"{dt:.15g}", f"{dt/1000:.15g}", n_origins[lag], f"{total[lag]:.15g}", len(indices)]
+            for category, selected in groups.items():
+                row.extend([f"{curves[category][lag]:.15g}" if selected else "", len(selected)])
+            writer.writerow(row)
+    return total, n_origins
+
+
+def write_results(out_dir, pairs, lags, frame_dt_fs, ct, n_origins, temp_dir, files):
+    n_centers = write_mapping(temp_dir / "mapping.csv", pairs)
     with (temp_dir / "Ct.csv").open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle)
         writer.writerow(["lag_frames", "time_fs", "time_ps", "C(t)", "n_origins", "n_bonds"])
         for lag, value, count in zip(lags, ct, n_origins):
             dt = lag * frame_dt_fs
             writer.writerow([lag, f"{dt:.15g}", f"{dt / 1000:.15g}", f"{value:.15g}", count, len(pairs)])
-    for name in ("mapping.csv", "Ct.csv"):
+    for name in files:
         (temp_dir / name).replace(out_dir / name)
-    return len(by_center)
+    return n_centers
 
 
 def positive_int(value):
@@ -285,6 +380,10 @@ def parse_args():
     parser.add_argument("xdatcar", type=Path, help="Input XDATCAR or XDATCAR.gz.")
     parser.add_argument("--center", required=True, help="Center element, e.g. Ta or P.")
     parser.add_argument("--ligand", choices=("Cl", "O"), required=True)
+    parser.add_argument("--split-oxygen", action="store_true",
+                        help="Group retained M-O bonds by first-frame CrystalNN: OB >=2, OT=1, OU=0.")
+    parser.add_argument("--framework-cations", nargs="+", metavar="ELEMENT",
+                        help="With --split-oxygen: default all elements except Li, Na, O and Cl.")
     parser.add_argument("--time-step", type=positive_float, required=True, metavar="FS",
                         help="MD integration timestep in fs.")
     parser.add_argument("--step-skip", type=positive_int, required=True, metavar="STEPS",
@@ -297,7 +396,7 @@ def parse_args():
     lag_limit.add_argument("--all-lags", action="store_true", help="Calculate up to the last available frame lag.")
     parser.add_argument("--include-zero", action="store_true", help="Include the zero-lag row C(0) = 1.")
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--mapping", type=Path, help="Reuse a headerless mapping and skip CrystalNN.")
+    selection.add_argument("--mapping", type=Path, help="Use a final mapping instead of M-centered screening.")
     selection.add_argument("--endpoint-filter", choices=("center-subset", "pair-intersection"),
                            default="center-subset",
                            help="Keep an entire initial row if all ligands survive (default), or keep each common bond.")
@@ -315,8 +414,14 @@ def main():
     start = perf_counter()
     if args.center == args.ligand:
         raise ValueError("Center and ligand elements must be different.")
-    out_dir = args.out_dir or Path(f"Ct_{args.center}-{args.ligand}")
-    for name in ("mapping.csv", "Ct.csv"):
+    if args.split_oxygen and (args.ligand != "O" or args.center in {"Li", "Na", "Cl"}):
+        raise ValueError("--split-oxygen requires a framework center and --ligand O.")
+    if args.framework_cations and (not args.split_oxygen or args.center not in args.framework_cations):
+        raise ValueError("--framework-cations requires --split-oxygen and must include the center.")
+    suffix = "_oxygen" if args.split_oxygen else ""
+    out_dir = args.out_dir or Path(f"Ct_{args.center}-{args.ligand}{suffix}")
+    files = ("mapping.csv", "Ct.csv") + (SPLIT_FILES if args.split_oxygen else ())
+    for name in files:
         destination = (out_dir / name).resolve()
         if args.xdatcar.resolve() == destination or (args.mapping and args.mapping.resolve() == destination):
             raise ValueError("Choose an output directory whose outputs do not overwrite inputs.")
@@ -327,7 +432,7 @@ def main():
     with TemporaryDirectory(prefix=".acf-", dir=out_dir) as scratch:
         temp_dir = Path(scratch)
         vector_path = temp_dir / "vectors.bin"
-        nframes, initial_pairs, indices = stage_vectors(args, vector_path)
+        nframes, initial_pairs, indices, oxygen = stage_vectors(args, vector_path)
         pairs = [initial_pairs[i] for i in indices]
         first_lag = 0 if args.include_zero else 1
         max_lag = nframes - 1
@@ -340,11 +445,15 @@ def main():
               f"frame interval {frame_dt_fs:g} fs, origin stride {args.origin_stride} frames.", flush=True)
         vectors = np.memmap(vector_path, dtype=np.float64, mode="r", shape=(nframes, len(initial_pairs), 3))
         try:
-            ct, n_origins = autocorrelation(vectors, indices, max_lag, args.origin_stride, args.workers)
+            if args.split_oxygen:
+                ct, n_origins = split_correlations(vectors, indices, initial_pairs, oxygen, max_lag, args, temp_dir)
+            else:
+                ct, n_origins = autocorrelation(vectors, indices, max_lag, args.origin_stride, args.workers)
         finally:
             del vectors
         n_centers = write_results(
-            out_dir, pairs, range(first_lag, max_lag + 1), frame_dt_fs, ct[first_lag:], n_origins[first_lag:], temp_dir
+            out_dir, pairs, range(first_lag, max_lag + 1), frame_dt_fs, ct[first_lag:], n_origins[first_lag:],
+            temp_dir, files
         )
     print(f"Wrote {out_dir / 'Ct.csv'} and mapping.csv ({n_centers} centers, {len(pairs)} bonds) "
           f"in {perf_counter() - start:.2f} s.", flush=True)

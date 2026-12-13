@@ -24,8 +24,41 @@ python framework_bond_acf.py XDATCAR --center Ta --ligand O --time-step 2 --step
 默认用 CrystalNN 分别识别首末帧配位。只有某中心的全部初始目标配体在末帧仍与该中心配位，才保留这一行初始键。末帧可以增加配体。首末帧筛选可能保留中途断开后又重连的键。
 
 - `--endpoint-filter pair-intersection` 逐键取首末帧交集。
-- `--mapping mapping.csv` 直接使用已筛选的无表头配位表，跳过 CrystalNN。
+- `--mapping mapping.csv` 直接使用已筛选的无表头配位表，跳过以 M 为中心的首末帧筛选。启用氧分组时仍会计算以 O 为中心的邻居。
 - `--max-bond-length-angstrom` 可另外指定距离阈值（Å），任一保存帧中超出阈值的键都会被剔除。
+
+## 区分桥连氧和端基氧
+
+```bash
+python framework_bond_acf.py XDATCAR --center P --ligand O --time-step 2 --step-skip 100 --split-oxygen
+python framework_bond_acf.py XDATCAR --center Ta --ligand O --time-step 2 --step-skip 100 --split-oxygen
+```
+
+在完整结构上按原规则筛选 M–O 键。分类时从首帧副本中移除 Li 和 Na，以 O 为中心计算 CrystalNN 邻居。氧氯化物默认把 Li、Na、O、Cl 之外的元素视作骨架阳离子，也可显式指定 `--framework-cations Ta P`。按原始编号和周期像去重，氧的首帧类别在整条轨迹上固定。P–O–Ta 中的 O 对 P–O 和 Ta–O 都属于桥连氧。
+
+| 类型 | 骨架阳离子邻居数 | 输出列 |
+| --- | ---: | --- |
+| OB，桥连氧 | ≥ 2 | `C_OB`、`n_OB` |
+| OT，端基氧 | 1 | `C_OT`、`n_OT` |
+| OU，未配位氧 | 0 | `C_OU`、`n_OU` |
+
+默认目录为 `Ct_P-O_oxygen/` 或 `Ct_Ta-O_oxygen/`。`Ct_oxygen.csv` 给出各组及总曲线。计数以键为单位，空组计数为零、Ct 留空。按各组键数加权即得到 `Ct.csv` 的总曲线。`oxygen_bonds.csv` 逐键记录中心、氧、类别、配位数、邻居组成及周期像。`mapping_OB.csv`、`mapping_OT.csv`、`mapping_OU.csv` 可单独用于后续计算。
+
+## 比较 NT、NTP-3:1 和 NTP-1:1 的 300 K 与 600 K 结果
+
+输入目录 `NTP_MLMD_2ns/` 下的 `1p5Na2O/`（NT）、`NTP_3_1/` 和 `NTP_1_1/` 各放置 `XDATCAR_300K` 与 `XDATCAR_600K`。该示例按 10,001 帧、每帧 200 fs、每隔 100 帧取时间原点计算。每个滞后时间使用 100 个有效起点。支持坐标末列带元素标签的轨迹，读取时校验标签与头部顺序。
+
+```bash
+python run_comparison.py NTP_MLMD_2ns --out-dir NTP_Ct_20ps
+python plot_comparison.py NTP_Ct_20ps
+python plot_oxygen.py NTP_Ct_20ps
+```
+
+- `run_comparison.py` 计算 NT 的 Ta–Cl、Ta–O 及两个 NTP 体系的 Ta–Cl、Ta–O、P–O。总曲线汇总于 `Ct_all.csv`，各组数据在 `data/<体系>/<温度>/<键型>/`。所有 M–O 计算都启用氧分组。
+- `plot_comparison.py` 生成按体系和键型排列的对比图、各体系单图、NT Ta–O 与 NTP P–O 对比图，以及两个温度各自的 `Ct_TaCl_*K.png`。
+- `plot_oxygen.py` 生成桥连与端基对比图、两个温度各自的 `Ct_terminal_*K.png` 和 `oxygen_summary.csv`。汇总表列出入选键数、去重氧数及选定时间点的 Ct。
+
+可将计算输出目录复制到装有 Arial 的机器上运行后两条命令。图中不同温度的纵轴范围按这组数据分别设置。
 
 ## 复现 NTP 3:1 的 600 K 计算与绘图
 
